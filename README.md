@@ -63,7 +63,7 @@ Bu bölüm, Mevzuat MCP aracını 5ire gibi Claude Desktop dışındaki MCP iste
     * **Name:** `Mevzuat MCP`
     * **Command:**
         ```
-        uvx --from git+https://github.com/saidsurucu/mevzuat-mcp mevzuat-mcp
+        uvx --from git+https://github.com/kamilklkn/mevzuat-mcp mevzuat-mcp
         ```
     * **Save** butonuna basarak kaydedin.
 ![5ire ayarları](./5ire-settings.png)
@@ -86,7 +86,7 @@ Bu bölüm, Mevzuat MCP aracını 5ire gibi Claude Desktop dışındaki MCP iste
           "command": "uvx",
           "args": [
             "--from",
-            "git+https://github.com/saidsurucu/mevzuat-mcp",
+            "git+https://github.com/kamilklkn/mevzuat-mcp",
             "mevzuat-mcp"
           ]
         }
@@ -103,9 +103,9 @@ CB Kararı ve CB Genelgesi gibi PDF tabanlı mevzuatlar için Mistral OCR kullan
 1. [Mistral AI Console](https://console.mistral.ai/) üzerinden API anahtarı alın
 2. **uvx ile çalıştırırken** environment variable olarak verin:
    ```bash
-   MISTRAL_API_KEY=your_api_key_here uvx --from git+https://github.com/saidsurucu/mevzuat-mcp mevzuat-mcp
+   MISTRAL_API_KEY=your_api_key_here uvx --from git+https://github.com/kamilklkn/mevzuat-mcp mevzuat-mcp
    ```
-3. API anahtarı olmadan da sistem çalışır, ancak PDF'ler markitdown ile işlenir (daha düşük kalite)
+3. API anahtarı olmadan da sistem çalışır, ancak PDF'ler markitdown ile işlenir (daha düşük kalite). Taranmış bölümler okunamaz; bu durumda `error_message` metnin eksik olabileceğini belirtir
 
 ---
 🛠️ **Kullanılabilir Araçlar (MCP Tools)**
@@ -134,7 +134,7 @@ Bu FastMCP sunucusu LLM modelleri için **18 araç** sunar. Her mevzuat türü i
 
 ### Cumhurbaşkanı Kararı (Presidential Decisions)
 * **`search_cbbaskankarar`**: CB Kararı başlıklarında arama yapar (PDF - OCR destekli)
-* **`search_within_cbbaskankarar`**: CB Kararı içeriğinde anahtar kelime araması yapar
+* **`get_cbbaskankarar_content`**: CB Kararının tam metnini getirir
 
 ### CB Yönetmeliği (Presidential Regulations)
 * **`search_cbyonetmelik`**: CB Yönetmeliği başlıklarında arama yapar
@@ -142,11 +142,11 @@ Bu FastMCP sunucusu LLM modelleri için **18 araç** sunar. Her mevzuat türü i
 
 ### CB Genelgesi (Presidential Circulars)
 * **`search_cbgenelge`**: CB Genelgesi başlıklarında arama yapar (PDF - OCR destekli)
-* **`search_within_cbgenelge`**: CB Genelgesi içeriğinde anahtar kelime araması yapar
+* **`get_cbgenelge_content`**: CB Genelgesinin tam metnini getirir
 
 ### Tebliğ (Communiqués)
 * **`search_teblig`**: Tebliğ başlıklarında arama yapar
-* **`search_within_teblig`**: Tebliğ maddelerinde anahtar kelime araması yapar
+* **`get_teblig_content`**: Tebliğin tam metnini getirir
 
 ### Ortak Parametreler
 

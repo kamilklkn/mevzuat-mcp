@@ -7,6 +7,27 @@ from typing import List, Dict
 from pydantic import BaseModel
 
 
+# Laws write "**Madde 1-**", regulations "**MADDE 1 –**" or "**MADDE 1**-", and
+# provisional or additional articles "**GEÇİCİ MADDE 1-**" or "**Ek Madde 1-**".
+# A header without a dash only counts when it is bold, so that a line of running
+# text which starts with a reference ("madde 5 uyarınca") does not start an article.
+ARTICLE_HEADER = re.compile(
+    r"^[ \t\xa0|]*"
+    r"(?:(?P<bold>\*{2,})[ \t]*)?"
+    r"(?:(?P<prefix>ek|ge[çÇ][iİ]c[iİ]|m[üÜ]kerrer)\s+)?"
+    r"madde[\s*]+"
+    r"(?P<number>\d+(?:/[a-zçğışöü0-9]+)?)\.?"
+    r"(?(bold)(?:[\s*]*[–—-]|[ \t]*\*\*)|\s*[–—-])",
+    re.IGNORECASE | re.MULTILINE,
+)
+ARTICLE_PREFIXES = {"ek": "EK", "geçici": "GEÇİCİ", "mükerrer": "MÜKERRER"}
+
+
+def turkish_lower(text: str) -> str:
+    """Lowercase with Turkish İ/i and I/ı. Keeps the length, so offsets stay valid."""
+    return text.replace("İ", "i").replace("I", "ı").lower()
+
+
 class MaddeMatch(BaseModel):
     """A single article match result."""
     madde_no: str  # e.g., "1", "15", "142"
@@ -33,20 +54,15 @@ def split_into_articles(markdown_content: str) -> List[Dict[str, str]]:
     """
     articles = []
 
-    # Split by article headers: **MADDE X –** or **MADDE X**-
-    # Regex to match both formats:
-    # - **MADDE 1 –** (dash inside **) - used in some laws
-    # - **MADDE 1**- (dash outside **) - used in regulations
-    pattern = r'\*\*MADDE\s+(\d+)(?:\s*[–-])?\*\*\s*-?'
-
     # Find all article positions
-    matches = list(re.finditer(pattern, markdown_content))
+    matches = list(ARTICLE_HEADER.finditer(markdown_content))
 
     if not matches:
         return []
 
     for i, match in enumerate(matches):
-        madde_no = match.group(1)
+        prefix = turkish_lower(match['prefix'] or '')
+        madde_no = f"{ARTICLE_PREFIXES[prefix]} {match['number']}" if prefix else match['number']
         start_pos = match.start()
 
         # Find end position (start of next article or end of content)
@@ -91,85 +107,57 @@ def _matches_query(content: str, query: str, case_sensitive: bool = False) -> tu
     Returns:
         (matches: bool, score: int) - Whether content matches and relevance score
     """
-    # Parse exact phrases (quoted) - before any case conversion
-    exact_phrases = re.findall(r'"([^"]*)"', query)
+    def normalize(text: str) -> str:
+        return text if case_sensitive else turkish_lower(text)
 
-    # Remove exact phrases from query for further parsing
-    temp_query = query
-    for phrase in exact_phrases:
-        temp_query = temp_query.replace(f'"{phrase}"', '')
-
-    # Apply case sensitivity
-    search_content = content if case_sensitive else content.lower()
-
-    # Split by logical operators while preserving them (operators are case sensitive - must be uppercase)
-    tokens = re.split(r'\s+(AND|OR|NOT)\s+', temp_query)
-    tokens = [t.strip() for t in tokens if t.strip()]
-
-    # Build evaluation stack
-    # Start with True (neutral for AND chains)
-    result = None
-    current_op = 'AND'  # Default operator
+    search_content = normalize(content)
     score = 0
+    matches = False
 
-    # Check exact phrases first
-    for phrase in exact_phrases:
-        phrase_search = phrase if case_sensitive else phrase.lower()
-        if phrase_search in search_content:
-            score += search_content.count(phrase_search) * 2  # Exact matches worth more
-            if result is None:
-                result = True
+    # AND binds tighter than OR: "a AND b OR c" is "(a AND b) OR c".
+    # A quoted phrase is one token, so operators inside it are plain text.
+    tokens = re.findall(r'"[^"]*"|[^\s"]+', query)
+    group_matches, group_score, group_has_term = True, 0, False
+    negate = False
+    words: List[str] = []
+
+    def close_term(term: str, weight: int) -> None:
+        nonlocal group_matches, group_score, group_has_term, negate
+        term = normalize(term).strip()
+        if term:
+            count = search_content.count(term)
+            if negate:
+                group_matches = group_matches and count == 0
+            else:
+                group_has_term = True
+                group_matches = group_matches and count > 0
+                group_score += count * weight
+        negate = False
+
+    def close_words() -> None:
+        # Words without an operator between them are searched as written.
+        if words:
+            close_term(" ".join(words), 1)
+            words.clear()
+
+    for token in tokens + ["OR"]:
+        if token.startswith('"') and len(token) > 1:
+            close_words()
+            close_term(token.strip('"'), 2)  # Exact phrases are worth more
+        elif token in ("AND", "OR", "NOT"):
+            close_words()
+            if token == "NOT":
+                negate = True
+            elif token == "OR":
+                if group_matches and group_has_term:
+                    matches = True
+                    score += group_score
+                group_matches, group_score, group_has_term = True, 0, False
+                negate = False
         else:
-            if current_op == 'AND' or result is None:
-                return False, 0  # Required phrase not found
+            words.append(token)
 
-    # Process remaining tokens
-    i = 0
-    while i < len(tokens):
-        token = tokens[i]
-
-        if token in ('AND', 'OR', 'NOT'):
-            current_op = token
-            i += 1
-            continue
-
-        # Token is a search term - apply case sensitivity
-        search_token = token if case_sensitive else token.lower()
-        term_found = search_token in search_content
-        term_count = search_content.count(search_token) if term_found else 0
-
-        if current_op == 'AND':
-            if result is None:
-                result = term_found
-                if term_found:
-                    score += term_count
-            else:
-                result = result and term_found
-                if term_found:
-                    score += term_count
-                else:
-                    return False, 0  # AND condition failed
-
-        elif current_op == 'OR':
-            if result is None:
-                result = term_found
-            else:
-                result = result or term_found
-            if term_found:
-                score += term_count
-
-        elif current_op == 'NOT':
-            if term_found:
-                return False, 0  # NOT condition failed
-            # NOT doesn't affect score
-
-        i += 1
-
-    # If no terms were processed, default to False
-    if result is None:
-        result = False
-
-    return result, score
+    return matches, score
 
 
 def search_articles_by_keyword(
@@ -209,8 +197,8 @@ def search_articles_by_keyword(
 
         if matches_query and score > 0:
             # Generate preview (first occurrence of a search term)
-            search_content = content if case_sensitive else content.lower()
-            search_keyword = keyword if case_sensitive else keyword.lower()
+            search_content = content if case_sensitive else turkish_lower(content)
+            search_keyword = keyword
 
             # Try to find first quoted phrase or first word
             preview_terms = re.findall(r'"([^"]*)"', search_keyword)
@@ -221,7 +209,7 @@ def search_articles_by_keyword(
 
             preview = ""
             if preview_terms:
-                first_term = preview_terms[0] if case_sensitive else preview_terms[0].lower()
+                first_term = preview_terms[0] if case_sensitive else turkish_lower(preview_terms[0])
                 if first_term in search_content:
                     keyword_pos = search_content.find(first_term)
                     start = max(0, keyword_pos - 100)

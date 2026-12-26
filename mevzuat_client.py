@@ -11,8 +11,11 @@ import time
 import os
 from pathlib import Path
 from bs4 import BeautifulSoup
-from markitdown import MarkItDown
-from typing import Dict, Optional, Any, NamedTuple
+from markitdown import MarkItDown, StreamInfo
+from markitdown.converters import PdfConverter
+from pdfminer.high_level import extract_pages
+from pdfminer.layout import LTChar, LTFigure, LTImage, LTPage, LTTextContainer
+from typing import Dict, Optional, Any, NamedTuple, Tuple
 from mevzuat_models import (
     MevzuatSearchRequestNew, MevzuatSearchResultNew, MevzuatDocumentNew,
     MevzuatArticleContent
@@ -28,6 +31,11 @@ except ImportError:
     pass  # python-dotenv not installed, will use os.environ only
 
 logger = logging.getLogger(__name__)
+
+# Smaller images, such as the state emblem above a circular, are not scanned text.
+SCANNED_IMAGE_PAGE_SHARE = 0.01
+# The site answers unknown legislation numbers with this page and status 200.
+NOT_FOUND_TEXT = "404 - Sayfa Bulunamadı"
 
 
 class CacheEntry(NamedTuple):
@@ -123,7 +131,10 @@ class MevzuatApiClientNew:
         self._mistral_api_key = mistral_api_key or os.environ.get("MISTRAL_API_KEY")
         if self._mistral_api_key:
             try:
-                from mistralai import Mistral
+                try:
+                    from mistralai.client import Mistral  # mistralai 2 and later
+                except ImportError:
+                    from mistralai import Mistral  # mistralai 1
                 self._mistral_client = Mistral(api_key=self._mistral_api_key)
                 logger.info("Mistral OCR client initialized")
             except ImportError:
@@ -179,9 +190,12 @@ class MevzuatApiClientNew:
                 return cached_result
 
         try:
-            html_bytes = html_content.encode('utf-8')
-            html_io = io.BytesIO(html_bytes)
-            conv_res = self._md_converter.convert(html_io)
+            # State the type explicitly: without it, markitdown can take an HTML
+            # fragment for plain text and return the tags unconverted.
+            conv_res = self._md_converter.convert_stream(
+                io.BytesIO(html_content.encode('utf-8')),
+                stream_info=StreamInfo(extension=".html", mimetype="text/html", charset="utf-8"),
+            )
             markdown_result = conv_res.text_content.strip() if conv_res and conv_res.text_content else ""
         except Exception:
             # Fallback: use BeautifulSoup for text extraction
@@ -193,6 +207,50 @@ class MevzuatApiClientNew:
             self._cache.put(cache_key, markdown_result)
 
         return markdown_result
+
+    def _has_scanned_text(self, pdf_bytes: bytes) -> bool:
+        """Finds large images without a text layer, such as the scanned body of a circular."""
+        def leaves(element, kinds):
+            if isinstance(element, kinds):
+                yield element
+            elif isinstance(element, (LTPage, LTFigure)):
+                for child in element:
+                    yield from leaves(child, kinds)
+
+        for page in extract_pages(io.BytesIO(pdf_bytes)):
+            texts = [text for text in leaves(page, (LTTextContainer, LTChar)) if text.get_text().strip()]
+            for image in leaves(page, LTImage):
+                if image.width * image.height < SCANNED_IMAGE_PAGE_SHARE * page.width * page.height:
+                    continue
+                if not any(
+                    image.x0 <= (text.x0 + text.x1) / 2 <= image.x1 and image.y0 <= (text.y0 + text.y1) / 2 <= image.y1
+                    for text in texts
+                ):
+                    return True
+        return False
+
+    def _pdf_to_markdown(self, pdf_bytes: bytes) -> Tuple[str, Optional[str]]:
+        """Extracts the text layer of a PDF. Returns (markdown, error_message)."""
+        try:
+            # MarkItDown.convert_stream falls back to plain text when PDF parsing
+            # fails, which would return the raw PDF bytes as legislation text.
+            result = PdfConverter().convert(
+                io.BytesIO(pdf_bytes),
+                StreamInfo(extension=".pdf", mimetype="application/pdf"),
+            )
+            markdown_content = result.text_content.strip()
+            has_scanned_text = self._has_scanned_text(pdf_bytes)
+        except Exception as e:
+            logger.warning(f"PDF extraction failed: {e}")
+            return "", "The document is a PDF and its text could not be extracted."
+        if not markdown_content:
+            return "", "The document is a PDF without extractable text (it may be a scanned image)."
+        if has_scanned_text:
+            return markdown_content, (
+                "The text is probably incomplete: parts of this PDF are images, "
+                "which can only be read with OCR (set MISTRAL_API_KEY)."
+            )
+        return markdown_content, None
 
     async def _ocr_pdf_with_mistral(self, pdf_bytes: bytes, pdf_url: str) -> Optional[str]:
         """
@@ -651,6 +709,9 @@ class MevzuatApiClientNew:
                 result = self._md_converter.convert_stream(doc_stream, file_extension=".doc")
                 markdown_content = result.text_content.strip() if result and result.text_content else ""
 
+                if NOT_FOUND_TEXT in markdown_content:
+                    raise Exception("the site returned its not-found page")
+
                 if markdown_content:
                     logger.info(f"DOC conversion successful for {mevzuat_no}")
                     if cache_key and self._cache:
@@ -684,25 +745,31 @@ class MevzuatApiClientNew:
             response.raise_for_status()
 
             pdf_bytes = response.content
+            if not pdf_bytes.startswith(b"%PDF"):
+                raise ValueError("the site did not return a PDF")
             markdown_content = ""
+
+            error_message = None
 
             # For CB Kararı (tur=20) and CB Genelgesi (tur=22), use Mistral OCR (handles images + text)
             if mevzuat_tur in [20, 22] and self._mistral_client:
                 doc_type = "CB Kararı" if mevzuat_tur == 20 else "CB Genelgesi"
                 logger.info(f"Using Mistral OCR for {doc_type} PDF")
                 markdown_content = await self._ocr_pdf_with_mistral(pdf_bytes, pdf_url)
-
-                # Fallback to markitdown if OCR fails
                 if not markdown_content:
                     logger.warning("Mistral OCR failed, falling back to markitdown")
-                    pdf_stream = io.BytesIO(pdf_bytes)
-                    result = self._md_converter.convert_stream(pdf_stream, file_extension=".pdf")
-                    markdown_content = result.text_content.strip() if result and result.text_content else ""
-            else:
-                # Use markitdown for other types
-                pdf_stream = io.BytesIO(pdf_bytes)
-                result = self._md_converter.convert_stream(pdf_stream, file_extension=".pdf")
-                markdown_content = result.text_content.strip() if result and result.text_content else ""
+
+            if not markdown_content:
+                markdown_content, error_message = self._pdf_to_markdown(pdf_bytes)
+
+            if error_message:
+                # Not cached, so that a later call can still get the full text.
+                return MevzuatArticleContent(
+                    madde_id=mevzuat_no,
+                    mevzuat_id=mevzuat_no,
+                    markdown_content=markdown_content,
+                    error_message=error_message
+                )
 
             if markdown_content:
                 logger.info(f"PDF conversion successful for {mevzuat_no}")
@@ -768,6 +835,14 @@ class MevzuatApiClientNew:
 
             # Parse with BeautifulSoup
             soup = BeautifulSoup(html_content, 'lxml')
+
+            if any(NOT_FOUND_TEXT in heading.get_text() for heading in soup.find_all('h1')):
+                return MevzuatArticleContent(
+                    madde_id=mevzuat_no,
+                    mevzuat_id=mevzuat_no,
+                    markdown_content="",
+                    error_message="Legislation not found"
+                )
 
             # Remove unwanted tags
             for tag in soup(['script', 'style', 'nav', 'header', 'footer']):
