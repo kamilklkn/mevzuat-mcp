@@ -1,67 +1,113 @@
-# mevzuat_models.py
+# mevzuat_models_new.py
 """
-Pydantic models for the Adalet Bakanlığı Mevzuat MCP server.
-Defines data structures for search requests, search results, and document content.
+Pydantic models for mevzuat.gov.tr MCP server.
+Defines data structures for search requests and results from the new API.
 """
 
-from pydantic import BaseModel, Field, HttpUrl, PlainSerializer, ConfigDict
-from typing import List, Optional, Dict, Any, Annotated, Literal
-from enum import Enum
-import datetime
+from pydantic import BaseModel, Field
+from typing import List, Optional, Dict, Any, Literal
 
-# Using Literal types instead of Enums to avoid $ref references
-MevzuatTurEnum = Literal[
-    "KANUN", "CB_KARARNAME", "YONETMELIK", "CB_YONETMELIK", 
-    "CB_KARAR", "CB_GENELGE", "KHK", "TUZUK", "KKY", "UY", 
-    "TEBLIGLER", "MULGA"
+# Mevzuat types from mevzuat.gov.tr
+MevzuatTurLiteral = Literal[
+    "Kanun",
+    "KHK",
+    "Tuzuk",
+    "Kurum Yönetmeliği",
+    "Cumhurbaşkanlığı Kararnamesi",
+    "Cumhurbaşkanı Kararı",
+    "CB Yönetmeliği",
+    "CB Genelgesi",
+    "Tebliğ",
+    "Diğer"
 ]
 
-SortFieldEnum = Literal[
-    "RESMI_GAZETE_TARIHI", "KAYIT_TARIHI", "MEVZUAT_NUMARASI"
+# Search location options
+AranacakYerLiteral = Literal[
+    "1",  # Başlık
+    "2",  # Madde Başlığı
+    "3",  # Tüm Metin
 ]
 
-SortDirectionEnum = Literal["desc", "asc"]
 
-class MevzuatSearchRequest(BaseModel):
-    """Request model for searching legislation documents. Used by the client."""
-    mevzuat_adi: Optional[str] = Field(None, description="The name of the legislation or a keyword to search for. For an exact phrase search, enclose the term in double quotes. E.g., 'ticaret' or '\"türk ceza kanunu\"'.")
-    phrase: Optional[str] = Field(None, description="Search for this term in the FULL TEXT of the legislation. For an exact phrase search, enclose the term in double quotes.")
-    mevzuat_no: Optional[str] = Field(None, description="The specific number of the legislation.")
-    resmi_gazete_sayisi: Optional[str] = Field(None, description="The issue number of the Official Gazette.")
-    mevzuat_tur_list: List[MevzuatTurEnum] = Field(
-        default_factory=lambda: ["KANUN", "CB_KARARNAME", "YONETMELIK", "CB_YONETMELIK", "CB_KARAR", "CB_GENELGE", "KHK", "TUZUK", "KKY", "UY", "TEBLIGLER", "MULGA"],
-        description="Filter by legislation type. Defaults to all types."
-    )
-    page_number: int = Field(1, ge=1, description="The page number of the search results.")
-    page_size: int = Field(5, ge=1, le=10, description="Number of results per page.")
-    sort_field: SortFieldEnum = Field(
-        "RESMI_GAZETE_TARIHI",
-        description="Field to sort the results by."
-    )
-    sort_direction: SortDirectionEnum = Field(
-        "desc",
-        description="Sorting direction."
-    )
-    
-class MevzuatTur(BaseModel):
-    """Model for the legislation type object in search results."""
-    id: int
-    name: str
-    description: str
+class MevzuatSearchRequestNew(BaseModel):
+    """Request model for searching legislation on mevzuat.gov.tr"""
 
-class MevzuatDocument(BaseModel):
-    """Model for a single legislation document found in search results."""
-    mevzuat_id: str = Field(..., alias="mevzuatId")
-    mevzuat_no: Optional[int] = Field(None, alias="mevzuatNo")
-    mevzuat_adi: str = Field(..., alias="mevzuatAdi")
-    mevzuat_tur: MevzuatTur = Field(..., alias="mevzuatTur")
-    resmi_gazete_tarihi: Optional[datetime.datetime] = Field(None, alias="resmiGazeteTarihi")
-    resmi_gazete_sayisi: Optional[str] = Field(None, alias="resmiGazeteSayisi")
-    url: Optional[str] = None
+    mevzuat_tur: MevzuatTurLiteral = Field(
+        "Kanun",
+        description="Type of legislation. Currently only 'Kanun' (laws) are fully supported for content extraction."
+    )
 
-class MevzuatSearchResult(BaseModel):
-    """Model for the overall search result from the legislation API."""
-    documents: List[MevzuatDocument]
+    aranacak_ifade: Optional[str] = Field(
+        None,
+        description="Search term or phrase to look for in legislation"
+    )
+
+    aranacak_yer: int = Field(
+        3,
+        ge=1,
+        le=3,
+        description="Where to search: 1=Title only, 2=Article titles, 3=Full text (default)"
+    )
+
+    tam_cumle: bool = Field(
+        False,
+        description="Exact phrase match (true) or any word match (false, default)"
+    )
+
+    mevzuat_no: Optional[str] = Field(
+        None,
+        description="Specific legislation number to search for"
+    )
+
+    baslangic_tarihi: Optional[str] = Field(
+        None,
+        description="Start date for filtering (format: DD.MM.YYYY)"
+    )
+
+    bitis_tarihi: Optional[str] = Field(
+        None,
+        description="End date for filtering (format: DD.MM.YYYY)"
+    )
+
+    page_number: int = Field(
+        1,
+        ge=1,
+        description="Page number of results"
+    )
+
+    page_size: int = Field(
+        10,
+        ge=1,
+        le=100,
+        description="Number of results per page"
+    )
+
+
+class MevzuatDocumentNew(BaseModel):
+    """Model for a single legislation document from mevzuat.gov.tr"""
+
+    mevzuat_no: str = Field(..., description="Legislation number")
+    mev_adi: str = Field(..., description="Legislation title/name")
+    kabul_tarih: Optional[str] = Field(None, description="Acceptance date")
+    resmi_gazete_tarihi: Optional[str] = Field(None, description="Official Gazette publication date")
+    resmi_gazete_sayisi: Optional[str] = Field(None, description="Official Gazette issue number")
+    mevzuat_tertip: str = Field(..., description="Legislation series/order")
+    mevzuat_tur: int = Field(..., description="Legislation type code")
+    url: str = Field(..., description="Relative URL to view the legislation")
+
+    def get_pdf_url(self) -> str:
+        """Generate PDF download URL for this legislation (only works for Kanun)."""
+        return f"https://www.mevzuat.gov.tr/MevzuatMetin/{self.mevzuat_tur}.{self.mevzuat_tertip}.{self.mevzuat_no}.pdf"
+
+    def get_web_url(self) -> str:
+        """Generate web page URL for this legislation."""
+        return f"https://www.mevzuat.gov.tr/{self.url}"
+
+
+class MevzuatSearchResultNew(BaseModel):
+    """Model for search results from mevzuat.gov.tr"""
+
+    documents: List[MevzuatDocumentNew]
     total_results: int
     current_page: int
     page_size: int
@@ -69,19 +115,9 @@ class MevzuatSearchResult(BaseModel):
     query_used: Dict[str, Any]
     error_message: Optional[str] = None
 
-class MevzuatArticleNode(BaseModel):
-    """Recursive model for an article/section in the legislation's table of contents tree."""
-    madde_id: str = Field(..., alias="maddeId")
-    madde_no: Optional[int] = Field(None, alias="maddeNo")
-    title: Optional[str] = None
-    description: Optional[str] = None
-    children: List['MevzuatArticleNode'] = []
-    mevzuat_id: str = Field(..., alias="mevzuatId")
-
-MevzuatArticleNode.model_rebuild()
 
 class MevzuatArticleContent(BaseModel):
-    """Model for the content of a single legislation article."""
+    """Model for the content of legislation (reused from old models)."""
     madde_id: str
     mevzuat_id: str
     markdown_content: str
