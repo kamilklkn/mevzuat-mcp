@@ -9,13 +9,21 @@ import logging
 import base64
 import io
 from bs4 import BeautifulSoup
-from markitdown import MarkItDown
-from typing import Dict, List, Optional, Any
+from markitdown import MarkItDown, StreamInfo
+from markitdown.converters import PdfConverter
+from pdfminer.high_level import extract_pages
+from pdfminer.layout import LTFigure, LTImage
+from typing import Dict, List, Optional, Any, Tuple
 from mevzuat_models import (
     MevzuatSearchRequest, MevzuatSearchResult, MevzuatDocument, MevzuatTur,
     MevzuatArticleNode, MevzuatArticleContent
 )
 logger = logging.getLogger(__name__)
+
+PDF_BASE64_PREFIX = "JVBERi0"  # "%PDF-" in base64
+NO_ARTICLE_TREE_CODE = "MEVZUAT_ERROR_0005"  # "İlgili mevzuata ait ağaç yapısı mevcut değildir."
+# Images covering at least this share of a page are treated as scanned text.
+SCANNED_IMAGE_PAGE_SHARE = 0.1
 
 class MevzuatApiClient:
     BASE_URL = "https://bedesten.adalet.gov.tr/mevzuat"
@@ -43,15 +51,53 @@ class MevzuatApiClient:
     def _markdown_from_html(self, html_content: str) -> str:
         if not html_content: return ""
         try:
-            html_bytes = html_content.encode('utf-8')
-            html_io = io.BytesIO(html_bytes)
-            conv_res = self._md_converter.convert(html_io)
-            if conv_res and conv_res.text_content:
-                return conv_res.text_content.strip()
-            return ""
+            # State the type explicitly: without it, markitdown can take an HTML
+            # fragment for plain text and return the tags unconverted.
+            conv_res = self._md_converter.convert_stream(
+                io.BytesIO(html_content.encode('utf-8')),
+                stream_info=StreamInfo(extension=".html", mimetype="text/html", charset="utf-8"),
+            )
+            return conv_res.text_content.strip()
         except Exception:
             soup = BeautifulSoup(html_content, 'lxml')
             return soup.get_text(separator='\n', strip=True)
+
+    def _has_scanned_text(self, pdf_bytes: bytes) -> bool:
+        """Some circulars have a text header and signature around a scanned body."""
+        def image_area(element) -> float:
+            if isinstance(element, LTImage):
+                return element.width * element.height
+            if isinstance(element, LTFigure):
+                return sum(image_area(child) for child in element)
+            return 0
+
+        return any(
+            sum(image_area(element) for element in page) >= SCANNED_IMAGE_PAGE_SHARE * page.width * page.height
+            for page in extract_pages(io.BytesIO(pdf_bytes))
+        )
+
+    def _content_to_markdown(self, b64_content: str, document_id: str) -> Tuple[str, Optional[str]]:
+        """Converts base64 HTML or PDF content to Markdown. Returns (markdown, error_message)."""
+        if not b64_content.startswith(PDF_BASE64_PREFIX):
+            return self._markdown_from_html(self._html_from_base64(b64_content)), None
+        try:
+            pdf_bytes = base64.b64decode(b64_content)
+            # MarkItDown.convert_stream falls back to plain text when PDF parsing
+            # fails, which would return the raw PDF bytes as legislation text.
+            result = PdfConverter().convert(
+                io.BytesIO(pdf_bytes),
+                StreamInfo(extension=".pdf", mimetype="application/pdf"),
+            )
+            markdown_content = result.text_content.strip()
+            has_scanned_text = self._has_scanned_text(pdf_bytes)
+        except Exception as e:
+            logger.warning(f"PDF extraction failed for {document_id}: {e}")
+            return "", "The document is a PDF and its text could not be extracted."
+        if not markdown_content:
+            return "", "The document is a PDF without extractable text (it may be a scanned image)."
+        if has_scanned_text:
+            return markdown_content, "The text is probably incomplete: parts of this PDF are images, which cannot be read."
+        return markdown_content, None
 
     async def search_documents(self, request: MevzuatSearchRequest) -> MevzuatSearchResult:
         """Performs a detailed search for legislation documents."""
@@ -102,12 +148,18 @@ class MevzuatApiClient:
             response = await self._http_client.post(f"{self.BASE_URL}/mevzuatMaddeTree", json=payload)
             response.raise_for_status()
             data = response.json()
-            if data.get("metadata", {}).get("FMTY") != "SUCCESS": return []
-            root_node = data.get("data", {})
-            return [MevzuatArticleNode.model_validate(child) for child in root_node.get("children", [])]
-        except Exception as e:
+            metadata = data.get("metadata") or {}
+            if metadata.get("FMC") == NO_ARTICLE_TREE_CODE:
+                return []
+            if metadata.get("FMTY") != "SUCCESS":
+                raise RuntimeError(metadata.get("FMTE") or "Unknown API error")
+            root_node = data.get("data") or {}
+            return [MevzuatArticleNode.model_validate(child) for child in root_node.get("children") or []]
+        except Exception:
+            # An empty list tells the caller "this document has no articles", so
+            # a failed request must not be reported as one.
             logger.exception(f"Error fetching article tree for mevzuatId {mevzuat_id}")
-            return []
+            raise
 
     async def get_article_content(self, madde_id: str, mevzuat_id: str) -> MevzuatArticleContent:
         payload = {"data": {"id": madde_id, "documentType": "MADDE"}, "applicationName": "UyapMevzuat"}
@@ -119,9 +171,8 @@ class MevzuatApiClient:
                 return MevzuatArticleContent(madde_id=madde_id, mevzuat_id=mevzuat_id, markdown_content="", error_message=data.get("metadata", {}).get("FMTE", "Failed to retrieve content."))
             content_data = data.get("data", {})
             b64_content = content_data.get("content", "")
-            html_content = self._html_from_base64(b64_content)
-            markdown_content = self._markdown_from_html(html_content)
-            return MevzuatArticleContent(madde_id=madde_id, mevzuat_id=mevzuat_id, markdown_content=markdown_content)
+            markdown_content, error_message = self._content_to_markdown(b64_content, madde_id)
+            return MevzuatArticleContent(madde_id=madde_id, mevzuat_id=mevzuat_id, markdown_content=markdown_content, error_message=error_message)
         except Exception as e:
             logger.exception(f"Error fetching content for maddeId {madde_id}")
             return MevzuatArticleContent(madde_id=madde_id, mevzuat_id=mevzuat_id, markdown_content="", error_message=f"An unexpected error occurred: {e}")
@@ -143,27 +194,11 @@ class MevzuatApiClient:
             content_data = data.get("data", {})
             b64_content = content_data.get("content", "")
             
-            # Handle PDF content - try to extract if it's a PDF
-            if b64_content.startswith("JVBERi0"):  # PDF header in base64
-                try:
-                    import base64
-                    pdf_bytes = base64.b64decode(b64_content)
-                    # Use markitdown to convert PDF to markdown
-                    from markitdown import MarkItDown
-                    md = MarkItDown()
-                    result = md.convert_stream(pdf_bytes, file_extension=".pdf")
-                    markdown_content = result.text_content
-                except Exception as pdf_error:
-                    logger.warning(f"PDF extraction failed for {mevzuat_id}: {pdf_error}")
-                    markdown_content = f"PDF content available but could not be extracted. Content length: {len(b64_content)} characters."
-            else:
-                # Handle HTML content
-                html_content = self._html_from_base64(b64_content)
-                markdown_content = self._markdown_from_html(html_content)
-            
+            markdown_content, error_message = self._content_to_markdown(b64_content, mevzuat_id)
+
             return MevzuatArticleContent(
                 madde_id=mevzuat_id, mevzuat_id=mevzuat_id,
-                markdown_content=markdown_content
+                markdown_content=markdown_content, error_message=error_message
             )
         except Exception as e:
             logger.exception(f"Error fetching full document content for mevzuatId {mevzuat_id}")

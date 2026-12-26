@@ -38,8 +38,7 @@ from mevzuat_models import (
 
 app = FastMCP(
     name="MevzuatGovTrMCP",
-    instructions="MCP server for Adalet Bakanlığı Mevzuat Bilgi Sistemi. Allows detailed searching of Turkish legislation and retrieving the content of specific articles.",
-    dependencies=["httpx", "beautifulsoup4", "lxml", "markitdown", "pypdf"]
+    instructions="MCP server for Adalet Bakanlığı Mevzuat Bilgi Sistemi. Allows detailed searching of Turkish legislation and retrieving the content of specific articles."
 )
 
 mevzuat_client = MevzuatApiClient()
