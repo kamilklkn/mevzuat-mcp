@@ -11,6 +11,8 @@ import io
 from bs4 import BeautifulSoup
 from markitdown import MarkItDown, StreamInfo
 from markitdown.converters import PdfConverter
+from pdfminer.high_level import extract_pages
+from pdfminer.layout import LTFigure, LTImage
 from typing import Dict, List, Optional, Any, Tuple
 from mevzuat_models import (
     MevzuatSearchRequest, MevzuatSearchResult, MevzuatDocument, MevzuatTur,
@@ -19,6 +21,9 @@ from mevzuat_models import (
 logger = logging.getLogger(__name__)
 
 PDF_BASE64_PREFIX = "JVBERi0"  # "%PDF-" in base64
+NO_ARTICLE_TREE_CODE = "MEVZUAT_ERROR_0005"  # "İlgili mevzuata ait ağaç yapısı mevcut değildir."
+# Images covering at least this share of a page are treated as scanned text.
+SCANNED_IMAGE_PAGE_SHARE = 0.1
 
 class MevzuatApiClient:
     BASE_URL = "https://bedesten.adalet.gov.tr/mevzuat"
@@ -57,23 +62,41 @@ class MevzuatApiClient:
             soup = BeautifulSoup(html_content, 'lxml')
             return soup.get_text(separator='\n', strip=True)
 
+    def _has_scanned_text(self, pdf_bytes: bytes) -> bool:
+        """Some circulars have a text header and signature around a scanned body."""
+        def image_area(element) -> float:
+            if isinstance(element, LTImage):
+                return element.width * element.height
+            if isinstance(element, LTFigure):
+                return sum(image_area(child) for child in element)
+            return 0
+
+        return any(
+            sum(image_area(element) for element in page) >= SCANNED_IMAGE_PAGE_SHARE * page.width * page.height
+            for page in extract_pages(io.BytesIO(pdf_bytes))
+        )
+
     def _content_to_markdown(self, b64_content: str, document_id: str) -> Tuple[str, Optional[str]]:
         """Converts base64 HTML or PDF content to Markdown. Returns (markdown, error_message)."""
         if not b64_content.startswith(PDF_BASE64_PREFIX):
             return self._markdown_from_html(self._html_from_base64(b64_content)), None
         try:
+            pdf_bytes = base64.b64decode(b64_content)
             # MarkItDown.convert_stream falls back to plain text when PDF parsing
             # fails, which would return the raw PDF bytes as legislation text.
             result = PdfConverter().convert(
-                io.BytesIO(base64.b64decode(b64_content)),
+                io.BytesIO(pdf_bytes),
                 StreamInfo(extension=".pdf", mimetype="application/pdf"),
             )
             markdown_content = result.text_content.strip()
+            has_scanned_text = self._has_scanned_text(pdf_bytes)
         except Exception as e:
             logger.warning(f"PDF extraction failed for {document_id}: {e}")
             return "", "The document is a PDF and its text could not be extracted."
         if not markdown_content:
             return "", "The document is a PDF without extractable text (it may be a scanned image)."
+        if has_scanned_text:
+            return markdown_content, "The text is probably incomplete: parts of this PDF are images, which cannot be read."
         return markdown_content, None
 
     async def search_documents(self, request: MevzuatSearchRequest) -> MevzuatSearchResult:
@@ -125,9 +148,11 @@ class MevzuatApiClient:
             response = await self._http_client.post(f"{self.BASE_URL}/mevzuatMaddeTree", json=payload)
             response.raise_for_status()
             data = response.json()
-            if data.get("metadata", {}).get("FMTY") != "SUCCESS":
-                logger.warning(f"Article tree request for mevzuatId {mevzuat_id} was not successful: {data.get('metadata')}")
+            metadata = data.get("metadata") or {}
+            if metadata.get("FMC") == NO_ARTICLE_TREE_CODE:
                 return []
+            if metadata.get("FMTY") != "SUCCESS":
+                raise RuntimeError(metadata.get("FMTE") or "Unknown API error")
             root_node = data.get("data") or {}
             return [MevzuatArticleNode.model_validate(child) for child in root_node.get("children") or []]
         except Exception:
